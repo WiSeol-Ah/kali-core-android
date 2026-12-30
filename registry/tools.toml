@@ -1,0 +1,78 @@
+# Tool registry specification for kali-core-android
+# Author: WeSeol-Ah
+
+version = 1
+
+[[tool]]
+name = "nmap"
+display = "Nmap"
+binary = "nmap"
+packages = ["nmap"]
+category = "scan"
+run_mode = "oneshot"
+min_api = 29
+needs_root = false
+needs_monitor_mode = false
+needs_raw_socket = true
+unprivileged_args = ["-sT", "-Pn"]
+
+[[tool]]
+name = "scapy-srp"
+display = "Scapy srp() L2 scan"
+binary = "python3"
+packages = ["python3-scapy"]
+category = "recon"
+run_mode = "oneshot"
+min_api = 29
+needs_root = false
+needs_monitor_mode = false
+needs_raw_socket = true
+
+[[tool]]
+name = "adaptixc2"
+display = "AdaptixC2 server"
+binary = "adaptix-server"
+# Installed manually or via custom release archive (not in default Kali APT)
+packages = []
+category = "c2"
+run_mode = "daemon"
+min_api = 29
+needs_root = false
+needs_monitor_mode = false
+needs_raw_socket = false
+
+[[tool]]
+name = "wifite"
+display = "Wifite"
+binary = "wifite"
+packages = ["wifite", "aircrack-ng", "hcxdumptool"]
+category = "wireless"
+run_mode = "oneshot"
+min_api = 29
+needs_root = true
+needs_monitor_mode = true
+needs_raw_socket = true
+
+[[tool]]
+name = "above"
+display = "above sniffer"
+binary = "above"
+packages = ["above"]
+category = "sniffing"
+run_mode = "oneshot"
+min_api = 29
+needs_root = true
+needs_monitor_mode = false
+needs_raw_socket = true
+
+[[tool]]
+name = "fping"
+display = "fping"
+binary = "fping"
+packages = ["fping"]
+category = "recon"
+run_mode = "oneshot"
+min_api = 29
+needs_root = false
+needs_monitor_mode = false
+needs_raw_socket = true
