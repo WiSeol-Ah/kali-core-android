@@ -119,6 +119,15 @@ pub fn build(
                     }
                 }
             }
+            ArgPart::Wrap {
+                prefix,
+                suffix,
+                param,
+            } => {
+                if let Some(v) = values.get(param.as_str()) {
+                    argv.push(format!("{prefix}{v}{suffix}").into());
+                }
+            }
         }
         if argv.len() > MAX_ARGV {
             return Err(ArgError::TooManyArgs);
@@ -337,6 +346,22 @@ mod tests {
                 OsString::from("-H"),
                 OsString::from("b")
             ]
+        );
+    }
+
+    #[test]
+    fn wrap_applies_prefix_and_suffix() {
+        let s = spec(
+            vec![ArgPart::Wrap {
+                prefix: "ssh://".into(),
+                suffix: ":22".into(),
+                param: "host".into(),
+            }],
+            vec![text("host", true)],
+        );
+        assert_eq!(
+            build(&s, &map(&[("host", "10.0.0.5")]), &[]).unwrap(),
+            vec![OsString::from("ssh://10.0.0.5:22")]
         );
     }
 
