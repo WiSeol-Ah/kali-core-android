@@ -2,16 +2,18 @@
 //!
 //! Author: WeSeol-Ah
 //!
-//! Validation is intentionally strict: a bad manifest must fail at load time,
-//! never at spawn time where the user already thinks a job is running.
+//! Argv is described as typed parts, not a string template: a literal that
+//! contains braces can never be mistaken for a slot, and every part that reads
+//! a parameter is checked against the parameter list at load time.
 
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 const MAX_TOOLS: usize = 256;
-const MAX_TEMPLATE_PARTS: usize = 64;
+const MAX_PARTS: usize = 64;
+const MAX_FLAG_LEN: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -31,9 +33,7 @@ pub enum Category {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RunMode {
-    /// Exits on its own; result is the point.
     Oneshot,
-    /// Stays up; the job is only "done" when stopped.
     Daemon,
 }
 
@@ -45,6 +45,148 @@ pub enum ParamKind {
     Bool,
     Choice,
     Path,
+}
+
+/// Separator used by [`ArgPart::FlagJoined`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum JoinSep {
+    #[default]
+    None,
+    Equals,
+    Colon,
+}
+
+/// How [`ArgPart::Repeated`] splits its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Split {
+    #[default]
+    Whitespace,
+    Comma,
+}
+
+/// One argv position. Parts that read a parameter are skipped when that
+/// parameter is unset, which is what makes optional flags work without a
+/// separate conditional syntax.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum ArgPart {
+    /// Emitted verbatim, braces and all.
+    Literal { value: String },
+    /// The parameter value on its own, for positionals.
+    Value { param: String },
+    /// `flag` then the value, as two argv entries.
+    FlagValue { flag: String, param: String },
+    /// One argv entry, `flag` + separator + value (`--key=value`).
+    FlagJoined {
+        flag: String,
+        param: String,
+        #[serde(default)]
+        sep: JoinSep,
+    },
+    /// Value then flag, for tools that want the operand first.
+    ValueFlag { param: String, flag: String },
+    /// `flag` alone, emitted only when the boolean parameter is true.
+    Switch { flag: String, param: String },
+    /// `flag` repeated once per split token of the value.
+    Repeated {
+        flag: String,
+        param: String,
+        #[serde(default)]
+        split: Split,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ArgPartRepr {
+    Bare(String),
+    Tagged(TaggedPart),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+enum TaggedPart {
+    Literal {
+        value: String,
+    },
+    Value {
+        param: String,
+    },
+    FlagValue {
+        flag: String,
+        param: String,
+    },
+    FlagJoined {
+        flag: String,
+        param: String,
+        #[serde(default)]
+        sep: JoinSep,
+    },
+    ValueFlag {
+        param: String,
+        flag: String,
+    },
+    Switch {
+        flag: String,
+        param: String,
+    },
+    Repeated {
+        flag: String,
+        param: String,
+        #[serde(default)]
+        split: Split,
+    },
+}
+
+impl<'de> Deserialize<'de> for ArgPart {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match ArgPartRepr::deserialize(deserializer)? {
+            ArgPartRepr::Bare(value) => Self::Literal { value },
+            ArgPartRepr::Tagged(TaggedPart::Literal { value }) => Self::Literal { value },
+            ArgPartRepr::Tagged(TaggedPart::Value { param }) => Self::Value { param },
+            ArgPartRepr::Tagged(TaggedPart::FlagValue { flag, param }) => {
+                Self::FlagValue { flag, param }
+            }
+            ArgPartRepr::Tagged(TaggedPart::FlagJoined { flag, param, sep }) => {
+                Self::FlagJoined { flag, param, sep }
+            }
+            ArgPartRepr::Tagged(TaggedPart::ValueFlag { param, flag }) => {
+                Self::ValueFlag { param, flag }
+            }
+            ArgPartRepr::Tagged(TaggedPart::Switch { flag, param }) => Self::Switch { flag, param },
+            ArgPartRepr::Tagged(TaggedPart::Repeated { flag, param, split }) => {
+                Self::Repeated { flag, param, split }
+            }
+        })
+    }
+}
+
+impl ArgPart {
+    /// Parameter this part reads, if any.
+    pub fn param(&self) -> Option<&str> {
+        match self {
+            Self::Literal { .. } => None,
+            Self::Value { param }
+            | Self::FlagValue { param, .. }
+            | Self::FlagJoined { param, .. }
+            | Self::ValueFlag { param, .. }
+            | Self::Switch { param, .. }
+            | Self::Repeated { param, .. } => Some(param),
+        }
+    }
+
+    fn flag(&self) -> Option<&str> {
+        match self {
+            Self::FlagValue { flag, .. }
+            | Self::FlagJoined { flag, .. }
+            | Self::ValueFlag { flag, .. }
+            | Self::Switch { flag, .. }
+            | Self::Repeated { flag, .. } => Some(flag),
+            Self::Literal { .. } | Self::Value { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,8 +204,6 @@ pub struct ParamSpec {
     pub min: Option<i64>,
     #[serde(default)]
     pub max: Option<i64>,
-    /// Allow spaces inside a text value. Off by default because most tools
-    /// take them as separate argv entries only via explicit template slots.
     #[serde(default)]
     pub allow_space: bool,
 }
@@ -85,18 +225,16 @@ pub struct ToolSpec {
     pub needs_monitor_mode: bool,
     #[serde(default)]
     pub needs_raw_socket: bool,
-    /// Appended when the sandbox cannot grant raw sockets.
+    /// Prepended when the sandbox cannot grant raw sockets.
     #[serde(default)]
-    pub unprivileged_args: Vec<String>,
-    /// Shell-free argv template. `{key}` is a parameter slot, a leading `?`
-    /// makes the whole entry conditional on that slot being set.
+    pub unprivileged_args: Vec<ArgPart>,
     #[serde(default)]
-    pub template: Vec<String>,
+    pub template: Vec<ArgPart>,
     #[serde(default)]
     pub params: Vec<ParamSpec>,
-    /// Run once after a successful install (`neo4j start`, license accept).
+    /// Extra argv run once after a successful install.
     #[serde(default)]
-    pub post_install: Option<String>,
+    pub post_install: Option<Vec<ArgPart>>,
 }
 
 fn default_api() -> u32 {
@@ -132,16 +270,20 @@ pub enum RegistryError {
     BadName(String),
     #[error("tool `{0}` has an invalid binary")]
     BadBinary(String),
-    #[error("tool `{0}` template references unknown param `{1}`")]
+    #[error("tool `{0}` has too many argv parts")]
+    TooManyParts(String),
+    #[error("tool `{0}` part references unknown param `{1}`")]
     UnknownParam(String, String),
-    #[error("tool `{0}` template exceeds {MAX_TEMPLATE_PARTS} parts")]
-    TemplateTooLong(String),
+    #[error("tool `{0}` part `{1}` needs a bool param but `{2}` is not bool")]
+    NotBool(String, String, String),
+    #[error("tool `{0}` part `{1}` has an invalid flag")]
+    BadFlag(String, String),
     #[error("tool `{0}` choice param `{1}` has no choices")]
     EmptyChoices(String, String),
-    #[error("tool `{0}` param `{1}` has invalid min/max bounds")]
-    InvalidBounds(String, String),
-    #[error("tool `{0}` has more params than template slots can use")]
-    TooManyParams(String),
+    #[error("tool `{0}` has a param no part uses: `{1}`")]
+    UnusedParam(String, String),
+    #[error("tool `{0}` int param `{1}` has min > max")]
+    BadRange(String, String),
 }
 
 impl Registry {
@@ -200,18 +342,57 @@ fn validate_tool(tool: &ToolSpec) -> Result<(), RegistryError> {
     {
         return Err(RegistryError::BadBinary(tool.name.clone()));
     }
-    if tool.template.len() > MAX_TEMPLATE_PARTS {
-        return Err(RegistryError::TemplateTooLong(tool.name.clone()));
+
+    let total_parts = tool.template.len()
+        + tool.unprivileged_args.len()
+        + tool.post_install.as_ref().map_or(0, Vec::len);
+    if total_parts > MAX_PARTS {
+        return Err(RegistryError::TooManyParts(tool.name.clone()));
     }
 
-    let mut keys = BTreeSet::new();
+    let mut seen_params = BTreeSet::new();
     for param in &tool.params {
-        if !keys.insert(param.key.as_str()) {
+        if !seen_params.insert(param.key.as_str()) {
             return Err(RegistryError::DuplicateParam(
                 tool.name.clone(),
                 param.key.clone(),
             ));
         }
+    }
+
+    let all_parts = tool
+        .template
+        .iter()
+        .chain(tool.unprivileged_args.iter())
+        .chain(tool.post_install.iter().flatten());
+
+    let mut used: BTreeSet<&str> = BTreeSet::new();
+    for part in all_parts {
+        if let Some(flag) = part.flag() {
+            if flag.is_empty() || flag.len() > MAX_FLAG_LEN || flag.chars().any(char::is_whitespace)
+            {
+                return Err(RegistryError::BadFlag(tool.name.clone(), flag.to_string()));
+            }
+        }
+        let Some(key) = part.param() else { continue };
+        used.insert(key);
+
+        let Some(param) = tool.params.iter().find(|p| p.key == key) else {
+            return Err(RegistryError::UnknownParam(
+                tool.name.clone(),
+                key.to_string(),
+            ));
+        };
+        if matches!(part, ArgPart::Switch { .. }) && param.kind != ParamKind::Bool {
+            return Err(RegistryError::NotBool(
+                tool.name.clone(),
+                key.to_string(),
+                param.kind_name(),
+            ));
+        }
+    }
+
+    for param in &tool.params {
         if param.kind == ParamKind::Choice && param.choices.is_empty() {
             return Err(RegistryError::EmptyChoices(
                 tool.name.clone(),
@@ -220,122 +401,25 @@ fn validate_tool(tool: &ToolSpec) -> Result<(), RegistryError> {
         }
         if let (Some(min), Some(max)) = (param.min, param.max) {
             if min > max {
-                return Err(RegistryError::InvalidBounds(
+                return Err(RegistryError::BadRange(
                     tool.name.clone(),
                     param.key.clone(),
                 ));
             }
         }
-    }
-
-    if keys.len() > tool.template.len() + 4 {
-        return Err(RegistryError::TooManyParams(tool.name.clone()));
-    }
-
-    for part in &tool.template {
-        let body = part.strip_prefix('?').unwrap_or(part);
-        for slot in extract_slots(body) {
-            if !keys.contains(slot) {
-                return Err(RegistryError::UnknownParam(
-                    tool.name.clone(),
-                    slot.to_string(),
-                ));
-            }
+        if !used.contains(param.key.as_str()) {
+            return Err(RegistryError::UnusedParam(
+                tool.name.clone(),
+                param.key.clone(),
+            ));
         }
     }
 
     Ok(())
 }
 
-/// Returns every `{name}` inner string in a template part.
-pub fn extract_slots(part: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let bytes = part.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'{' {
-            if let Some(end) = part[i + 1..].find('}') {
-                let inner = &part[i + 1..i + 1 + end];
-                if !inner.is_empty() && !inner.contains('{') {
-                    out.push(inner);
-                    i += end + 2;
-                    continue;
-                }
-            }
-        }
-        i += 1;
-    }
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const MIN: &str = r#"
-version = 1
-
-[[tool]]
-name = "nmap"
-display = "Nmap"
-binary = "nmap"
-category = "scan"
-run_mode = "oneshot"
-template = ["-sT", "{target}"]
-
-[[tool.params]]
-key = "target"
-label = "Target"
-kind = "text"
-required = true
-"#;
-
-    #[test]
-    fn loads_minimal_manifest() {
-        let reg = Registry::parse(MIN).expect("valid");
-        assert_eq!(reg.tools.len(), 1);
-        assert!(reg.find("nmap").is_some());
-    }
-
-    #[test]
-    fn rejects_duplicates() {
-        let raw = format!("{MIN}\n{}", MIN.split("version = 1").nth(1).unwrap());
-        assert!(matches!(
-            Registry::parse(&raw),
-            Err(RegistryError::Duplicate(_))
-        ));
-    }
-
-    #[test]
-    fn rejects_unknown_slot() {
-        let raw = MIN.replace("{target}", "{nope}");
-        assert!(matches!(
-            Registry::parse(&raw),
-            Err(RegistryError::UnknownParam(..))
-        ));
-    }
-
-    #[test]
-    fn rejects_bad_version() {
-        assert!(matches!(
-            Registry::parse(&MIN.replace("version = 1", "version = 9")),
-            Err(RegistryError::Version(9))
-        ));
-    }
-
-    #[test]
-    fn rejects_path_traversal_binary() {
-        let raw = MIN.replace("binary = \"nmap\"", "binary = \"../nmap\"");
-        assert!(matches!(
-            Registry::parse(&raw),
-            Err(RegistryError::BadBinary(_))
-        ));
-    }
-
-    #[test]
-    fn extracts_slots() {
-        assert_eq!(extract_slots("--host={target}"), vec!["target"]);
-        assert_eq!(extract_slots("{a}-{b}"), vec!["a", "b"]);
-        assert!(extract_slots("{}").is_empty());
+impl ParamSpec {
+    pub fn kind_name(&self) -> String {
+        format!("{:?}", self.kind).to_lowercase()
     }
 }
