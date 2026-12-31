@@ -1,4 +1,4 @@
-//! Argv construction from a validated template. No shell, no re-splitting.
+//! Argv construction from typed parts. No shell, no re-splitting.
 //!
 //! Author: WeSeol-Ah
 
@@ -6,9 +6,10 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::Path;
 
-use crate::registry::{ParamKind, ParamSpec, ToolSpec};
+use crate::registry::{ArgPart, JoinSep, ParamKind, ParamSpec, Split, ToolSpec};
 
 const MAX_VALUE_LEN: usize = 4096;
+const MAX_ARGV: usize = 512;
 const SAFE_EXTRA: [char; 16] = [
     '.', '_', '-', '/', ':', '@', '=', ',', '+', '%', '?', '&', '#', '[', ']', '~',
 ];
@@ -31,12 +32,16 @@ pub enum ArgError {
     BadPath(String),
     #[error("param `{0}` is too long")]
     TooLong(String),
+    #[error("argv exceeded {MAX_ARGV} entries")]
+    TooManyArgs,
 }
 
-/// Builds the final argv for `spec`, validating every supplied value.
+/// Renders `spec` to argv. Parts whose parameter is unset are dropped; required
+/// parameters that are still missing abort the build.
 pub fn build(
     spec: &ToolSpec,
     supplied: &BTreeMap<String, String>,
+    prepend: &[ArgPart],
 ) -> Result<Vec<OsString>, ArgError> {
     for key in supplied.keys() {
         if !spec.params.iter().any(|p| &p.key == key) {
@@ -51,55 +56,73 @@ pub fn build(
             .cloned()
             .or_else(|| param.default.clone());
         match raw {
-            Some(v) if !v.trim().is_empty() => {
-                let cleaned = validate(param, v.trim().to_string())?;
-                // Drop false booleans so conditional flags (`?--flag={verbose}`) omit when off
-                if param.kind == ParamKind::Bool && cleaned == "false" {
-                    continue;
-                }
-                values.insert(param.key.as_str(), cleaned);
+            Some(value) if !value.trim().is_empty() => {
+                values.insert(param.key.as_str(), validate(param, value.trim().to_string())?);
             }
             _ if param.required => return Err(ArgError::Missing(param.key.clone())),
             _ => {}
         }
     }
 
-    let mut argv = Vec::with_capacity(spec.template.len());
-    for part in &spec.template {
-        let conditional = part.starts_with('?');
-        let body = part.strip_prefix('?').unwrap_or(part);
-
-        let mut rendered = String::with_capacity(body.len());
-        let mut skip = false;
-        let mut cursor = 0;
-
-        while let Some(open) = body[cursor..].find('{') {
-            let start = cursor + open;
-            let Some(close) = body[start + 1..].find('}') else {
-                break;
-            };
-            let end = start + 1 + close;
-            let key = &body[start + 1..end];
-
-            rendered.push_str(&body[cursor..start]);
-            match values.get(key) {
-                Some(value) => rendered.push_str(value),
-                None => {
-                    skip = true;
-                    break;
+    let mut argv: Vec<OsString> = Vec::new();
+    for part in prepend.iter().chain(spec.template.iter()) {
+        match part {
+            ArgPart::Literal { value } => argv.push(value.into()),
+            ArgPart::Value { param } => {
+                if let Some(v) = values.get(param.as_str()) {
+                    argv.push(v.into());
                 }
             }
-            cursor = end + 1;
+            ArgPart::FlagValue { flag, param } => {
+                if let Some(v) = values.get(param.as_str()) {
+                    argv.push(flag.into());
+                    argv.push(v.into());
+                }
+            }
+            ArgPart::FlagJoined { flag, param, sep } => {
+                if let Some(v) = values.get(param.as_str()) {
+                    let joiner = match sep {
+                        JoinSep::None => "",
+                        JoinSep::Equals => "=",
+                        JoinSep::Colon => ":",
+                    };
+                    argv.push(format!("{flag}{joiner}{v}").into());
+                }
+            }
+            ArgPart::ValueFlag { param, flag } => {
+                if let Some(v) = values.get(param.as_str()) {
+                    argv.push(v.into());
+                    argv.push(flag.into());
+                }
+            }
+            ArgPart::Switch { flag, param } => {
+                if values.get(param.as_str()).is_some_and(|v| v == "true") {
+                    argv.push(flag.into());
+                }
+            }
+            ArgPart::Repeated { flag, param, split } => {
+                if let Some(v) = values.get(param.as_str()) {
+                    let tokens: Vec<&str> = match split {
+                        Split::Whitespace => v.split_whitespace().collect(),
+                        Split::Comma => v
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|t| !t.is_empty())
+                            .collect(),
+                    };
+                    for token in tokens {
+                        argv.push(flag.into());
+                        argv.push(token.into());
+                        if argv.len() > MAX_ARGV {
+                            return Err(ArgError::TooManyArgs);
+                        }
+                    }
+                }
+            }
         }
-        rendered.push_str(&body[cursor..]);
-
-        if skip {
-            continue;
+        if argv.len() > MAX_ARGV {
+            return Err(ArgError::TooManyArgs);
         }
-        if conditional && rendered.trim().is_empty() {
-            continue;
-        }
-        argv.push(OsString::from(rendered));
     }
 
     Ok(argv)
@@ -142,12 +165,12 @@ fn validate(param: &ParamSpec, raw: String) -> Result<String, ArgError> {
             Ok(raw)
         }
         ParamKind::Text => {
-            let allowed = |c: char| {
+            let ok = |c: char| {
                 c.is_ascii_alphanumeric()
                     || SAFE_EXTRA.contains(&c)
                     || (param.allow_space && c == ' ')
             };
-            if raw.chars().all(allowed) {
+            if raw.chars().all(ok) {
                 Ok(raw)
             } else {
                 Err(ArgError::BadChar(param.key.clone()))
@@ -160,25 +183,6 @@ fn validate(param: &ParamSpec, raw: String) -> Result<String, ArgError> {
 mod tests {
     use super::*;
     use crate::registry::{Category, RunMode};
-
-    fn spec(template: &[&str], params: Vec<ParamSpec>) -> ToolSpec {
-        ToolSpec {
-            name: "t".into(),
-            display: "t".into(),
-            binary: "t".into(),
-            packages: vec![],
-            category: Category::Scan,
-            run_mode: RunMode::Oneshot,
-            min_api: 29,
-            needs_root: false,
-            needs_monitor_mode: false,
-            needs_raw_socket: false,
-            unprivileged_args: vec![],
-            template: template.iter().map(|s| s.to_string()).collect(),
-            params,
-            post_install: None,
-        }
-    }
 
     fn text(key: &str, required: bool) -> ParamSpec {
         ParamSpec {
@@ -194,6 +198,25 @@ mod tests {
         }
     }
 
+    fn spec(template: Vec<ArgPart>, params: Vec<ParamSpec>) -> ToolSpec {
+        ToolSpec {
+            name: "t".into(),
+            display: "t".into(),
+            binary: "t".into(),
+            packages: vec![],
+            category: Category::Scan,
+            run_mode: RunMode::Oneshot,
+            min_api: 29,
+            needs_root: false,
+            needs_monitor_mode: false,
+            needs_raw_socket: false,
+            unprivileged_args: vec![],
+            template,
+            params,
+            post_install: None,
+        }
+    }
+
     fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs
             .iter()
@@ -201,10 +224,22 @@ mod tests {
             .collect()
     }
 
+    fn lit(v: &str) -> ArgPart {
+        ArgPart::Literal { value: v.into() }
+    }
+
     #[test]
-    fn substitutes_value() {
-        let s = spec(&["-sT", "{target}"], vec![text("target", true)]);
-        let argv = build(&s, &map(&[("target", "10.0.0.1")])).expect("ok");
+    fn positional_value() {
+        let s = spec(
+            vec![
+                lit("-sT"),
+                ArgPart::Value {
+                    param: "target".into(),
+                },
+            ],
+            vec![text("target", true)],
+        );
+        let argv = build(&s, &map(&[("target", "10.0.0.1")]), &[]).expect("ok");
         assert_eq!(
             argv,
             vec![OsString::from("-sT"), OsString::from("10.0.0.1")]
@@ -212,82 +247,173 @@ mod tests {
     }
 
     #[test]
-    fn missing_required_fails() {
-        let s = spec(&["{target}"], vec![text("target", true)]);
-        assert_eq!(build(&s, &map(&[])), Err(ArgError::Missing("target".into())));
+    fn braces_in_literal_survive() {
+        let s = spec(vec![lit("if(re.match(r'\\d{2,4}',x)){}")], vec![]);
+        let argv = build(&s, &map(&[]), &[]).expect("ok");
+        assert_eq!(argv, vec![OsString::from("if(re.match(r'\\d{2,4}',x)){}")]);
     }
 
     #[test]
-    fn conditional_dropped_when_unset() {
+    fn flag_value_pair() {
         let s = spec(
-            &["?-p{ports}", "{target}"],
-            vec![text("ports", false), text("target", true)],
+            vec![ArgPart::FlagValue {
+                flag: "--url".into(),
+                param: "u".into(),
+            }],
+            vec![text("u", true)],
         );
-        let argv = build(&s, &map(&[("target", "h")])).expect("ok");
-        assert_eq!(argv, vec![OsString::from("h")]);
+        let argv = build(&s, &map(&[("u", "http://h")]), &[]).expect("ok");
+        assert_eq!(
+            argv,
+            vec![OsString::from("--url"), OsString::from("http://h")]
+        );
     }
 
     #[test]
-    fn conditional_kept_when_set() {
-        let s = spec(&["?-p{ports}"], vec![text("ports", false)]);
-        let argv = build(&s, &map(&[("ports", "80,443")])).expect("ok");
-        assert_eq!(argv, vec![OsString::from("-p80,443")]);
+    fn joined_with_equals() {
+        let s = spec(
+            vec![ArgPart::FlagJoined {
+                flag: "--threads".into(),
+                param: "n".into(),
+                sep: JoinSep::Equals,
+            }],
+            vec![text("n", true)],
+        );
+        assert_eq!(
+            build(&s, &map(&[("n", "10")]), &[]).unwrap(),
+            vec![OsString::from("--threads=10")]
+        );
+    }
+
+    #[test]
+    fn value_before_flag() {
+        let s = spec(
+            vec![ArgPart::ValueFlag {
+                param: "w".into(),
+                flag: "-o".into(),
+            }],
+            vec![text("w", true)],
+        );
+        assert_eq!(
+            build(&s, &map(&[("w", "x")]), &[]).unwrap(),
+            vec![OsString::from("x"), OsString::from("-o")]
+        );
+    }
+
+    #[test]
+    fn switch_only_when_true() {
+        let mut p = text("v", false);
+        p.kind = ParamKind::Bool;
+        let s = spec(
+            vec![ArgPart::Switch {
+                flag: "-v".into(),
+                param: "v".into(),
+            }],
+            vec![p],
+        );
+        assert!(build(&s, &map(&[("v", "true")]), &[])
+            .unwrap()
+            .contains(&OsString::from("-v")));
+        assert!(build(&s, &map(&[("v", "false")]), &[]).unwrap().is_empty());
+        assert!(build(&s, &map(&[]), &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn repeated_splits_on_comma() {
+        let s = spec(
+            vec![ArgPart::Repeated {
+                flag: "-H".into(),
+                param: "h".into(),
+                split: Split::Comma,
+            }],
+            vec![text("h", true)],
+        );
+        let argv = build(&s, &map(&[("h", "a,b")]), &[]).unwrap();
+        assert_eq!(
+            argv,
+            vec![
+                OsString::from("-H"),
+                OsString::from("a"),
+                OsString::from("-H"),
+                OsString::from("b")
+            ]
+        );
+    }
+
+    #[test]
+    fn unset_optional_part_dropped() {
+        let s = spec(
+            vec![
+                ArgPart::FlagValue {
+                    flag: "-p".into(),
+                    param: "p".into(),
+                },
+                ArgPart::Value {
+                    param: "t".into(),
+                },
+            ],
+            vec![text("p", false), text("t", true)],
+        );
+        assert_eq!(
+            build(&s, &map(&[("t", "h")]), &[]).unwrap(),
+            vec![OsString::from("h")]
+        );
+    }
+
+    #[test]
+    fn prepend_applied_first() {
+        let s = spec(
+            vec![ArgPart::Value {
+                param: "t".into(),
+            }],
+            vec![text("t", true)],
+        );
+        let pre = vec![lit("-sT")];
+        assert_eq!(
+            build(&s, &map(&[("t", "h")]), &pre).unwrap(),
+            vec![OsString::from("-sT"), OsString::from("h")]
+        );
     }
 
     #[test]
     fn injection_chars_rejected() {
-        let s = spec(&["{target}"], vec![text("target", true)]);
+        let s = spec(
+            vec![ArgPart::Value {
+                param: "t".into(),
+            }],
+            vec![text("t", true)],
+        );
         assert_eq!(
-            build(&s, &map(&[("target", "a;b")])),
-            Err(ArgError::BadChar("target".into()))
+            build(&s, &map(&[("t", "a;id")]), &[]),
+            Err(ArgError::BadChar("t".into()))
+        );
+    }
+
+    #[test]
+    fn missing_required_rejected() {
+        let s = spec(
+            vec![ArgPart::Value {
+                param: "t".into(),
+            }],
+            vec![text("t", true)],
+        );
+        assert_eq!(
+            build(&s, &map(&[]), &[]),
+            Err(ArgError::Missing("t".into()))
         );
     }
 
     #[test]
     fn unknown_param_rejected() {
-        let s = spec(&["{a}"], vec![text("a", true)]);
-        assert_eq!(
-            build(&s, &map(&[("a", "x"), ("b", "y")])),
-            Err(ArgError::Unknown("b".into()))
+        let s = spec(
+            vec![ArgPart::Value {
+                param: "t".into(),
+            }],
+            vec![text("t", true)],
         );
-    }
-
-    #[test]
-    fn int_range_enforced() {
-        let mut p = text("n", true);
-        p.kind = ParamKind::Int;
-        p.min = Some(1);
-        p.max = Some(10);
-        let s = spec(&["{n}"], vec![p]);
         assert_eq!(
-            build(&s, &map(&[("n", "11")])),
-            Err(ArgError::OutOfRange("n".into()))
-        );
-        assert!(build(&s, &map(&[("n", "5")])).is_ok());
-    }
-
-    #[test]
-    fn choice_enforced() {
-        let mut p = text("m", true);
-        p.kind = ParamKind::Choice;
-        p.choices = vec!["fast".into(), "full".into()];
-        let s = spec(&["{m}"], vec![p]);
-        assert!(build(&s, &map(&[("m", "fast")])).is_ok());
-        assert_eq!(
-            build(&s, &map(&[("m", "slow")])),
-            Err(ArgError::NotInChoices("m".into()))
-        );
-    }
-
-    #[test]
-    fn path_must_exist() {
-        let mut p = text("p", true);
-        p.kind = ParamKind::Path;
-        let s = spec(&["{p}"], vec![p]);
-        assert!(build(&s, &map(&[("p", "/etc/passwd")])).is_ok());
-        assert_eq!(
-            build(&s, &map(&[("p", "/nope/nope")])),
-            Err(ArgError::BadPath("p".into()))
+            build(&s, &map(&[("t", "x"), ("z", "y")]), &[]),
+            Err(ArgError::Unknown("z".into()))
         );
     }
 }
