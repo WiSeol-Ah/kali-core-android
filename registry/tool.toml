@@ -1,0 +1,50 @@
+[[tool]]
+name = "gobuster"
+display = "Gobuster"
+binary = "gobuster"
+packages = ["gobuster", "dirb"]
+category = "web"
+run_mode = "oneshot"
+min_api = 29
+needs_root = false
+needs_monitor_mode = false
+needs_raw_socket = false
+template = [
+  "dir",
+  { kind = "flag-value", flag = "--url", param = "url" },
+  { kind = "flag-value", flag = "--wordlist", param = "wordlist" },
+  { kind = "flag-value", flag = "--extensions", param = "ext" },
+  { kind = "switch", flag = "--follow-redirects", param = "follow" },
+  { kind = "flag-joined", flag = "--threads", param = "threads", sep = "equals" },
+]
+
+[[tool.params]]
+key = "url"
+label = "Target URL"
+kind = "text"
+required = true
+
+[[tool.params]]
+key = "wordlist"
+label = "Wordlist"
+kind = "path"
+default = "/usr/share/wordlists/dirb/common.txt"
+
+[[tool.params]]
+key = "ext"
+label = "Extensions"
+kind = "text"
+
+[[tool.params]]
+key = "follow"
+label = "Follow redirects"
+kind = "bool"
+default = "true"
+
+[[tool.params]]
+key = "threads"
+label = "Threads"
+kind = "int"
+min = 1
+max = 200
+default = "10"
