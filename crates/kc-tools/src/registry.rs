@@ -96,6 +96,16 @@ pub enum ArgPart {
         #[serde(default)]
         split: Split,
     },
+    /// One argv entry built from the value, bracketed by literal affixes
+    /// (`ssh://` + host + `:22`, `/usr/share/seclists/` + name + `.txt`).
+    /// Either affix may be empty; both empty is rejected at load time.
+    Wrap {
+        #[serde(default)]
+        prefix: String,
+        #[serde(default)]
+        suffix: String,
+        param: String,
+    },
 }
 
 #[derive(Deserialize)]
@@ -138,6 +148,13 @@ enum TaggedPart {
         #[serde(default)]
         split: Split,
     },
+    Wrap {
+        #[serde(default)]
+        prefix: String,
+        #[serde(default)]
+        suffix: String,
+        param: String,
+    },
 }
 
 impl<'de> Deserialize<'de> for ArgPart {
@@ -159,6 +176,15 @@ impl<'de> Deserialize<'de> for ArgPart {
             ArgPartRepr::Tagged(TaggedPart::Repeated { flag, param, split }) => {
                 Self::Repeated { flag, param, split }
             }
+            ArgPartRepr::Tagged(TaggedPart::Wrap {
+                prefix,
+                suffix,
+                param,
+            }) => Self::Wrap {
+                prefix,
+                suffix,
+                param,
+            },
         })
     }
 }
@@ -173,7 +199,8 @@ impl ArgPart {
             | Self::FlagJoined { param, .. }
             | Self::ValueFlag { param, .. }
             | Self::Switch { param, .. }
-            | Self::Repeated { param, .. } => Some(param),
+            | Self::Repeated { param, .. }
+            | Self::Wrap { param, .. } => Some(param),
         }
     }
 
@@ -184,7 +211,7 @@ impl ArgPart {
             | Self::ValueFlag { flag, .. }
             | Self::Switch { flag, .. }
             | Self::Repeated { flag, .. } => Some(flag),
-            Self::Literal { .. } | Self::Value { .. } => None,
+            Self::Literal { .. } | Self::Value { .. } | Self::Wrap { .. } => None,
         }
     }
 }
@@ -278,6 +305,8 @@ pub enum RegistryError {
     NotBool(String, String, String),
     #[error("tool `{0}` part `{1}` has an invalid flag")]
     BadFlag(String, String),
+    #[error("tool `{0}` wrap part must have a non-empty prefix or suffix")]
+    EmptyWrap(String),
     #[error("tool `{0}` choice param `{1}` has no choices")]
     EmptyChoices(String, String),
     #[error("tool `{0}` has a param no part uses: `{1}`")]
@@ -374,6 +403,22 @@ fn validate_tool(tool: &ToolSpec) -> Result<(), RegistryError> {
                 return Err(RegistryError::BadFlag(tool.name.clone(), flag.to_string()));
             }
         }
+        if let ArgPart::Wrap { prefix, suffix, .. } = part {
+            if prefix.is_empty() && suffix.is_empty() {
+                return Err(RegistryError::EmptyWrap(tool.name.clone()));
+            }
+            if prefix.len() > MAX_FLAG_LEN
+                || suffix.len() > MAX_FLAG_LEN
+                || prefix.chars().any(char::is_whitespace)
+                || suffix.chars().any(char::is_whitespace)
+            {
+                return Err(RegistryError::BadFlag(
+                    tool.name.clone(),
+                    format!("{prefix}...{suffix}"),
+                ));
+            }
+        }
+
         let Some(key) = part.param() else { continue };
         used.insert(key);
 
