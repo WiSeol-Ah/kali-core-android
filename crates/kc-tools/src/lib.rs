@@ -8,6 +8,9 @@ pub mod ring;
 pub mod spawn;
 
 pub use args::{build, ArgError};
-pub use registry::{Category, ParamKind, ParamSpec, Registry, RegistryError, RunMode, ToolSpec};
+pub use registry::{
+    ArgPart, Category, JoinSep, ParamKind, ParamSpec, Registry, RegistryError, RunMode, Split,
+    ToolSpec,
+};
 pub use ring::Ring;
 pub use spawn::{OutputLine, RunOutcome, SpawnError, SpawnRequest, Stream};
