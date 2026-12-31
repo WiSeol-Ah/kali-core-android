@@ -1,0 +1,20 @@
+[package]
+name = "kc-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+kc-db = { path = "../kc-db" }
+kc-tools = { path = "../kc-tools" }
+kc-compat = { path = "../kc-compat" }
+tokio.workspace = true
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
